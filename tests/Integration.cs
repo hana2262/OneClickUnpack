@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Runtime.Serialization.Json;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
@@ -83,8 +85,7 @@ namespace OneClickUnpack
 
             Test("ZIP 唯一内层是改名为 JPG 的加密 7z", () =>
             {
-                var extractor = new Extractor(sevenZip, _ => { }, _ => { }, CancellationToken.None);
-                extractor.Passwords[1] = headerPass;
+                var extractor = WithPassword(headerPass, "单一文件.JPG");
                 var result = extractor.Run(new[] { onlyJpg }, Output(), "");
                 Check(result.Completed == 2 && !result.Errors.Any(), $"应解开两层，实际 {result.Completed} 层");
                 VerifyFile(result.Outputs.Single(), "单一文件.jpg", originals[jpg]);
@@ -96,8 +97,7 @@ namespace OneClickUnpack
                 Run(new[] { mixed }, count: 2, password: headerPass));
             Test("多层目录识别改名包和无后缀包，保留普通文件", () =>
             {
-                var extractor = new Extractor(sevenZip, _ => { }, _ => { }, CancellationToken.None);
-                extractor.Passwords[2] = headerPass;
+                var extractor = WithPassword(headerPass, "实际是加密包");
                 var result = extractor.Run(new[] { wrapped }, Output(), "");
                 Check(result.Completed == 4 && result.FinalFolders.Count == 2 && !result.Errors.Any(), "多层识别错误");
                 foreach (string leaf in result.FinalFolders) VerifyFile(leaf, Payload, Data);
@@ -157,15 +157,45 @@ namespace OneClickUnpack
                 Check(asked == 1 && result.Outputs.Count == 2 && !result.Errors.Any(), "重试失败");
                 foreach (string dir in result.Outputs) VerifyFile(dir, Payload, Data);
             });
-            Test("预填两层不同口令，第三层继承第二层", () =>
+            Test("外层显式密码优先，内层按关联选择，第三层继承第二层", () =>
             {
-                var extractor = new Extractor(sevenZip, _ => { }, _ => { }, CancellationToken.None);
-                extractor.Passwords[1] = headerPass;
+                var extractor = WithPassword(headerPass, "加密中层");
+                extractor.Store.Set("外层旧密码", "incorrect", "多重加密");
                 var result = extractor.Run(new[] { lockedOuter }, Output(), zipPass);
-                Check(result.Completed == 3 && !result.Errors.Any(), "分层预填口令未生效");
+                Check(result.Completed == 3 && !result.Errors.Any(), "显式密码、关联或继承未生效");
                 Check(File.Exists(Path.Combine(result.FinalFolders.Single(), Payload)), "未定位到最内层");
                 VerifyFile(result.Outputs.Single(), Payload, Data);
-                Check(extractor.Passwords.All(string.IsNullOrEmpty), "预填口令未清除");
+            });
+            Test("唯一文件名关联忽略大小写，优先于默认密码", () =>
+            {
+                var extractor = WithPassword(headerPass, "文件名.7Z");
+                extractor.Store.Set("默认", zipPass, "*");
+                Check(extractor.Store.Match("加密文件名.7z") == "常用", "未命中唯一显式关键词");
+                Check(extractor.Store.Match("加密.zip") == "默认", "未命中显式指定的默认密码");
+                var result = extractor.Run(new[] { encrypted7z, encryptedZip }, Output(), "");
+                Check(result.Outputs.Count == 2 && !result.Errors.Any(), "未按文件名独立匹配");
+                foreach (string dir in result.Outputs) VerifyFile(dir, Payload, Data);
+            });
+            Test("多个关键词冲突时等待手选，不降级为默认密码", () =>
+            {
+                var extractor = WithPassword(headerPass, "文件名");
+                extractor.Store.Set("另一项", zipPass, "加密");
+                extractor.Store.Set("默认", headerPass, "*");
+                Check(extractor.Store.Match("加密文件名.7z") == null, "冲突时不应挑选密码");
+                VerifyManualChoice(extractor, encrypted7z, "常用", false);
+            });
+            Test("关联密码错误后等待手选，不自动改用库中正确密码", () =>
+            {
+                var extractor = WithPassword(zipPass, "加密文件名");
+                extractor.Store.Set("手动选择", headerPass);
+                VerifyManualChoice(extractor, encrypted7z, "手动选择", true);
+                Check(extractor.Store.Get("常用") == zipPass, "手动选择不应改写关联");
+            });
+            Test("无关键词的正确密码只供手选", () =>
+            {
+                var extractor = WithPassword(headerPass, "");
+                Check(extractor.Store.Match("加密文件名.7z") == null, "未指定关联却命中");
+                VerifyManualChoice(extractor, encrypted7z, "常用", false);
             });
             Test("逐层询问并复用内层口令，临时任务不留明文", () =>
             {
@@ -182,7 +212,9 @@ namespace OneClickUnpack
                 var result = extractor.Run(new[] { lockedOuter }, output, "");
                 Check(asked == 2 && result.Completed == 3 && !result.Errors.Any(), "分层补填口令未生效");
                 VerifyFile(result.Outputs.Single(), Payload, Data);
-                Check(extractor.Passwords.All(string.IsNullOrEmpty), "临时口令未清除");
+                extractor.AskPassword = null;
+                var next = extractor.Run(new[] { encrypted7z }, output, "");
+                Check(next.Completed == 0 && next.Errors.Count == 1, "临时密码泄露到下次任务");
                 Check(!log.Any(line => line.Contains(zipPass) || line.Contains(headerPass)), "日志泄露分层口令");
                 var files = Directory.GetFiles(output, "*", SearchOption.AllDirectories);
                 Check(files.Length == 3, "临时任务产生了额外文件");
@@ -201,9 +233,13 @@ namespace OneClickUnpack
                 Check(asked == 1 && result.Completed == 1 && result.Errors.Count == 1, "跳过结果不符");
                 VerifyFile(result.Outputs.Single(), Path.GetFileName(lockedMiddle), originals[lockedMiddle]);
                 VerifyFile(result.Outputs.Single(), Payload, Data, 0);
-                Check(extractor.Passwords.All(string.IsNullOrEmpty), "跳过后口令未清除");
+                extractor.AskPassword = null;
+                Check(extractor.Run(new[] { encryptedZip }, Output(), "").Completed == 0, "跳过后口令未清除");
             });
-            Test("口令方案加密保存、重载、更新和删除", TestPasswordStore);
+            Test("常用密码加密重载、同名更新和删除", TestPasswordStore);
+            Test("重复关键词和重复默认密码均拒绝保存", TestDuplicateKeywords);
+            Test("旧版密码首次编辑时迁移，保留所有非空密码", TestLegacyStore);
+            Test("拒绝覆盖被篡改的密码库", TestTamperedStore);
             Test("关闭递归只解首层", () =>
             {
                 var extractor = new Extractor(sevenZip, _ => { }, _ => { }, CancellationToken.None);
@@ -242,31 +278,109 @@ namespace OneClickUnpack
 
         static string Output() => Directory.CreateDirectory(Path.Combine(root, "输出 " + passed)).FullName;
 
+        static Extractor WithPassword(string password, string keyword)
+        {
+            var store = new PasswordStore(Path.Combine(root, "测试密码库 " + passed, "profiles.dat"));
+            store.Set("常用", password, keyword);
+            return new Extractor(sevenZip, _ => { }, _ => { }, CancellationToken.None) { Store = store };
+        }
+
+        static void VerifyManualChoice(Extractor extractor, string archive, string choice, bool wasWrong)
+        {
+            int asked = 0;
+            extractor.AskPassword = (file, depth, retry) =>
+            {
+                Check(++asked == 1 && file == Path.GetFileName(archive) && depth == 1 && retry == wasWrong,
+                    "手动选取的文件或提示状态不符");
+                return extractor.Store.Get(choice);
+            };
+            var result = extractor.Run(new[] { archive }, Output(), "");
+            Check(asked == 1 && !result.Errors.Any(), "未等待手动选择或选择后未成功");
+            VerifyFile(result.Outputs.Single(), Payload, Data);
+        }
+
         static void TestPasswordStore()
         {
             string dir = Output();
             string path = Path.Combine(dir, "profiles.dat");
-            const string name = "测试方案-A";
-            var values = new[] { "Top-5298", "中层-B176", "", null };
+            const string name = "测试名称-A", original = "Top-5298", updated = "更新-B176", keyword = "Example-Key";
             var store = new PasswordStore(path);
-            Check(!store.Names.Any() && !File.Exists(path), "空方案不应创建文件");
-            store.Set(name, values);
-            CheckNoPlaintext(path, name, values[0], values[1]);
+            Check(!store.Names.Any() && !File.Exists(path), "空密码库不应创建文件");
+            store.Set(name, original, keyword);
+            CheckNoPlaintext(path, name, original, keyword);
             store = new PasswordStore(path);
-            Check(store.Names.Single() == name && store.Get(name).SequenceEqual(values), "解密重载结果不符");
-            store.Set("备用", values);
-            var updated = store.Get(name);
-            updated[0] = "Changed-7531";
-            Check(store.Get(name)[0] == values[0], "编辑副本影响已保存方案");
-            store.Set(name, updated);
-            CheckNoPlaintext(path, name, updated[0], values[0], values[1]);
+            Check(store.Names.Single() == name && store.Get(name) == original && store.Keyword(name) == keyword,
+                "解密重载结果不符");
+            store.Set("备用", original);
+            store.Set(name, updated, "New-Key");
+            CheckNoPlaintext(path, name, updated, original, "New-Key");
             store = new PasswordStore(path);
-            Check(store.Get(name).SequenceEqual(updated) && store.Get("备用").SequenceEqual(values), "方案更新错误");
+            Check(store.Names.Count() == 2 && store.Get(name) == updated && store.Get("备用") == original, "同名更新错误");
+            Check(store.Match("example-key.zip") == null && store.Match("xx-new-key.7z") == name, "关键词未同步更新");
             store.Set(name, null);
             store = new PasswordStore(path);
-            Check(store.Get(name) == null && store.Names.Single() == "备用", "删除影响其他方案");
+            Check(store.Get(name) == null && store.Names.Single() == "备用", "删除影响其他密码");
             store.Set("备用", null);
             Check(!store.Names.Any() && !Directory.EnumerateFileSystemEntries(dir).Any(), "删除后仍有存档或临时文件");
+        }
+
+        static void TestDuplicateKeywords()
+        {
+            string path = Path.Combine(Output(), "profiles.dat");
+            var store = new PasswordStore(path);
+            store.Set("关键词", "first", "Game-Key");
+            store.Set("默认", "second", "*");
+            byte[] original = File.ReadAllBytes(path);
+            foreach (string duplicate in new[] { "game-key", "*" })
+            {
+                bool rejected = false;
+                try { store.Set("重复项", "third", duplicate); }
+                catch (ArgumentException) { rejected = true; }
+                catch (InvalidOperationException) { rejected = true; }
+                Check(rejected && store.Get("重复项") == null && File.ReadAllBytes(path).SequenceEqual(original),
+                    "重复关联未拒绝或更改了密码库");
+            }
+        }
+
+        static void TestLegacyStore()
+        {
+            string path = Path.Combine(Output(), "profiles.dat");
+            var legacy = new Dictionary<string, string[]>
+            {
+                { "旧方案", new[] { "Old-Outer-123", null, "内层-456", "" } },
+                { "旧方案 2", new[] { "", "Another-789" } }
+            };
+            byte[] original;
+            using (var buffer = new MemoryStream())
+            {
+                new DataContractJsonSerializer(legacy.GetType()).WriteObject(buffer, legacy);
+                original = ProtectedData.Protect(buffer.ToArray(), null, DataProtectionScope.CurrentUser);
+            }
+            File.WriteAllBytes(path, original);
+            var store = new PasswordStore(path);
+            var expected = legacy.Values.SelectMany(p => p).Where(p => !string.IsNullOrEmpty(p)).ToList();
+            Check(store.Names.Select(store.Get).OrderBy(p => p).SequenceEqual(expected.OrderBy(p => p)), "迁移遗漏旧密码");
+            Check(store.Names.All(n => string.IsNullOrEmpty(store.Keyword(n))), "旧方案不应自动设置关联");
+            Check(File.ReadAllBytes(path).SequenceEqual(original), "读取时改写了旧密码库");
+            store.Set("新增", "New-Entry-543");
+            expected.Add("New-Entry-543");
+            store = new PasswordStore(path);
+            Check(store.Names.Select(store.Get).OrderBy(p => p).SequenceEqual(expected.OrderBy(p => p)), "编辑后旧密码丢失");
+            CheckNoPlaintext(path, expected.ToArray());
+        }
+
+        static void TestTamperedStore()
+        {
+            string path = Path.Combine(Output(), "profiles.dat");
+            new PasswordStore(path).Set("原记录", "Keep-012");
+            byte[] damaged = File.ReadAllBytes(path);
+            damaged[damaged.Length - 1] ^= 1;
+            File.WriteAllBytes(path, damaged);
+            bool rejected = false;
+            try { new PasswordStore(path).Set("新记录", "Replace-012"); }
+            catch (CryptographicException) { rejected = true; }
+            catch (InvalidDataException) { rejected = true; }
+            Check(rejected && File.ReadAllBytes(path).SequenceEqual(damaged), "损坏库未拒绝或已被覆盖");
         }
 
         static void CheckNoPlaintext(string file, params string[] secrets)

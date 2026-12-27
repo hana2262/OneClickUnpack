@@ -17,14 +17,18 @@ namespace OneClickUnpack
     public partial class MainWindow : Window
     {
         private string[] inputs = new string[0];
-        private readonly string[] passwords = new string[Extractor.MaxDepth];
+        private readonly string libraryPath;
         private readonly List<string> history = new List<string>();
         private string destination, resultPath;
         private CancellationTokenSource cancel;
         private bool closing;
 
-        public MainWindow(string[] args)
+        public MainWindow(string[] args) : this(args, Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OneClickUnpack", "profiles.dat")) { }
+
+        internal MainWindow(string[] args, string libraryPath)
         {
+            this.libraryPath = libraryPath;
             InitializeComponent();
             MaxHeight = SystemParameters.WorkArea.Height;
             var icon = new IconBitmapDecoder(new Uri("pack://application:,,,/OneClickUnpack;component/App.ico"),
@@ -53,7 +57,7 @@ namespace OneClickUnpack
         private void ClearFiles(object sender, RoutedEventArgs e)
         {
             SelectInputs(new string[0]);
-            ClearSecrets();
+            Secret.Clear();
         }
 
         private void PickFiles(object sender, RoutedEventArgs e)
@@ -96,10 +100,8 @@ namespace OneClickUnpack
 
         private void EditPasswords(object sender, RoutedEventArgs e)
         {
-            passwords[0] = Secret.Password;
-            if (new PasswordWindow(this, passwords).ShowDialog() != true) return;
-            Secret.Password = passwords[0];
-            Library.Content = passwords.Skip(1).Any(p => !string.IsNullOrEmpty(p)) ? "分层密码已设" : "分层密码库";
+            var dialog = new PasswordWindow(this, OpenLibrary(), Secret.Password);
+            if (dialog.ShowDialog() == true) Secret.Password = dialog.Choice;
         }
 
         private void PasswordChanged(object sender, RoutedEventArgs e)
@@ -107,11 +109,10 @@ namespace OneClickUnpack
             Placeholder.Visibility = Secret.Password.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        private void ClearSecrets()
+        private PasswordStore OpenLibrary()
         {
-            Secret.Clear();
-            Array.Clear(passwords, 0, passwords.Length);
-            Library.Content = "分层密码库";
+            try { return new PasswordStore(libraryPath); }
+            catch (Exception) { return null; }
         }
 
         private void DragFiles(object sender, DragEventArgs e)
@@ -157,7 +158,8 @@ namespace OneClickUnpack
             cancel = new CancellationTokenSource();
             var token = cancel.Token;
             var recursive = Nested.IsChecked == true;
-            passwords[0] = Secret.Password;
+            string password = Secret.Password;
+            var store = OpenLibrary();
             Options.IsEnabled = false;
             OpenFolder.Visibility = About.Visibility = Details.Visibility = Visibility.Collapsed;
             Start.Content = "取消解压";
@@ -166,6 +168,7 @@ namespace OneClickUnpack
             Progress.IsIndeterminate = true;
             resultPath = null;
             history.Clear();
+            if (store == null) history.Add("无法读取常用密码库，已保留原文件，本次可手动输入。");
             SetStatus("正在准备…");
             Extractor job = null;
             try
@@ -179,15 +182,14 @@ namespace OneClickUnpack
                             {
                                 Progress.IsIndeterminate = value < 0;
                                 Progress.Value = Math.Max(0, value);
-                            }), token) { Recursive = recursive };
-                        passwords.CopyTo(job.Passwords, 0);
+                            }), token) { Recursive = recursive, Store = store };
                         job.AskPassword = (name, depth, retry) => Dispatcher.Invoke(() =>
                         {
                             token.ThrowIfCancellationRequested();
-                            var prompt = new PasswordWindow(this, job.Passwords, depth, name, retry);
-                            return prompt.ShowDialog() == true ? job.PasswordFor(depth) : null;
+                            var prompt = new PasswordWindow(this, store, "", name, retry);
+                            return prompt.ShowDialog() == true ? prompt.Choice : null;
                         });
-                        return job.Run(inputs, destination, passwords[0]);
+                        return job.Run(inputs, destination, password);
                     }
                 });
                 if (result.Errors.Count == 0) SetStatus($"解压完成 · 共 {result.Completed} 个压缩包", "Accent");
@@ -212,7 +214,9 @@ namespace OneClickUnpack
                     OpenFolder.Visibility = Visibility.Visible;
                     OpenFolder.ToolTip = resultPath;
                 }
-                ClearSecrets();
+                Secret.Clear();
+                password = null;
+                store = null;
                 Options.IsEnabled = true;
                 Progress.Visibility = Visibility.Collapsed;
                 About.Visibility = Visibility.Visible;

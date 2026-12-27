@@ -1,133 +1,161 @@
 using System;
-using System.IO;
 using System.Linq;
 using System.Windows;
-using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
 
 namespace OneClickUnpack
 {
     public partial class PasswordWindow : Window
     {
-        private readonly PasswordBox[] fields = new PasswordBox[Extractor.MaxDepth];
         private readonly PasswordStore store;
-        private readonly string[] target;
-        private readonly int depth;
+        private sealed class Row
+        {
+            public string Name { get; set; }
+            public string Rule { get; set; }
+        }
+        public string Choice { get; private set; }
 
-        internal PasswordWindow(Window owner, string[] target, int depth = 0, string file = null, bool retry = false)
+        internal PasswordWindow(Window owner, PasswordStore store, string preset, string file = null, bool retry = false)
         {
             InitializeComponent();
             Owner = owner;
             MaxHeight = SystemParameters.WorkArea.Height;
-            this.target = target;
-            this.depth = depth;
-            if (depth > 0)
+            this.store = store;
+            if (file != null)
             {
-                TitleLine.Text = $"第 {depth} 层" + (!retry ? "需要密码" : string.IsNullOrEmpty(target[depth - 1])
-                    ? "需要另一个密码" : "密码不正确或加密数据损坏");
+                TitleLine.Text = retry ? "密码不正确或加密数据损坏" : "这个压缩包需要密码";
                 ArchiveName.Text = file;
                 ArchiveName.Visibility = Visibility.Visible;
+                Intro.Text = "选择左侧的常用密码，或直接在右侧输入。无需保存也能继续解压。";
                 Skip.Content = "跳过此包";
+                ApplyButton.Content = "继续解压";
             }
-            for (int i = 0; i < fields.Length; i++)
+            Secret.Password = preset;
+            if (store == null)
             {
-                string label = $"第 {i + 1} 层";
-                var panel = new DockPanel { Margin = new Thickness(0, 0, 12, 10) };
-                panel.Children.Add(new TextBlock { Text = label, Width = 56, VerticalAlignment = VerticalAlignment.Center,
-                    Foreground = SystemColor(i + 1 == depth ? "Accent" : "Ink") });
-                var box = new PasswordBox { BorderThickness = new Thickness(0), MaxLength = 256,
-                    VerticalContentAlignment = VerticalAlignment.Center };
-                AutomationProperties.SetName(box, label + "密码");
-                fields[i] = box;
-                panel.Children.Add(new Border { Style = (Style)FindResource("Field"), Child = box });
-                Fields.Children.Add(panel);
+                SaveOptions.IsEnabled = NewButton.IsEnabled = SaveButton.IsEnabled = false;
+                Empty.Text = "密码库不可用";
+                Message("本机密码库无法读取，已保留原文件。仍可手动输入。", "Warning");
             }
-            Fill(target);
-            Loaded += (s, e) =>
-            {
-                var box = fields[Math.Max(0, depth - 1)];
-                box.Focus();
-                box.SelectAll();
-            };
-            try
-            {
-                store = new PasswordStore(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "OneClickUnpack", "profiles.dat"));
-                Refresh();
-            }
-            catch (Exception)
-            {
-                Profiles.IsEnabled = SaveButton.IsEnabled = DeleteButton.IsEnabled = false;
-                Warn("本机密码库无法读取，已保护原文件。仍可仅本次使用。");
-            }
+            else Refresh();
+            Loaded += (s, e) => Secret.Focus();
         }
 
-        private System.Windows.Media.Brush SystemColor(string key) => (System.Windows.Media.Brush)FindResource(key);
-
-        private void Refresh()
+        private void Message(string text, string color = "Muted")
         {
-            Profiles.ItemsSource = store.Names.OrderBy(n => n).ToArray();
-            Profiles.Text = "";
+            Note.Foreground = (Brush)FindResource(color);
+            Note.Text = text;
         }
 
-        private void Fill(string[] values)
+        private void Refresh(string name = null)
         {
-            for (int i = 0; i < fields.Length; i++) fields[i].Password = values[i] ?? "";
+            var items = store.Names.OrderByDescending(n => store.Keyword(n) == "*").ThenBy(n => n)
+                .Select(n => new Row { Name = n, Rule = DescribeRule(store.Keyword(n)) }).ToArray();
+            SavedCount.Text = $"已保存 · {items.Length}";
+            Empty.Visibility = items.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            Favorites.ItemsSource = items;
+            Favorites.SelectedValue = name;
+            if (name != null) Favorites.ScrollIntoView(Favorites.SelectedItem);
         }
 
-        private void Warn(string message)
+        private static string DescribeRule(string keyword)
         {
-            Note.Foreground = SystemColor("Warning");
-            Note.Text = message;
+            if (keyword == "*") return "默认密码";
+            return keyword.Length == 0 ? "手动选择" : "文件名包含 " + keyword;
+        }
+
+        private void UpdateHint(object sender, TextChangedEventArgs e)
+        {
+            Hint.Visibility = Keyword.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private void DefaultChanged(object sender, RoutedEventArgs e)
+        {
+            bool active = DefaultChoice.IsChecked == true;
+            Keyword.IsEnabled = !active;
+            if (active) Keyword.Clear();
+            Hint.Text = active ? "默认密码无需关键词" : "留空时，仅供手动选择";
         }
 
         private void Choose(object sender, SelectionChangedEventArgs e)
         {
-            if (Profiles.SelectedItem is string name) Fill(store.Get(name));
+            if (!(Favorites.SelectedItem is Row row)) return;
+            string name = row.Name;
+            EntryName.Text = name;
+            EntryName.IsReadOnly = true;
+            Secret.Password = store.Get(name);
+            string keyword = store.Keyword(name);
+            DefaultChoice.IsChecked = keyword == "*";
+            Keyword.Text = keyword == "*" ? "" : keyword;
+            DeleteButton.Visibility = Visibility.Visible;
+            Message("可直接使用此密码。修改密码或匹配规则后，点击保存更新此项。");
         }
 
-        private void Reset(object sender, RoutedEventArgs e)
+        private void UseSelected(object sender, MouseButtonEventArgs e)
         {
-            Profiles.SelectedIndex = -1;
-            Profiles.Text = "";
-            Fill(new string[fields.Length]);
+            if (ItemsControl.ContainerFromElement(Favorites, e.OriginalSource as DependencyObject) is ListBoxItem)
+                Apply(sender, e);
         }
 
-        private void DeleteProfile(object sender, RoutedEventArgs e)
+        private void NewEntry(object sender, RoutedEventArgs e)
         {
-            string name = Profiles.Text.Trim();
-            if (store.Get(name) == null) { Warn("请先选择要删除的方案。"); return; }
+            Favorites.SelectedIndex = -1;
+            EntryName.IsReadOnly = false;
+            EntryName.Clear();
+            DefaultChoice.IsChecked = false;
+            Keyword.Clear();
+            Secret.Clear();
+            DeleteButton.Visibility = Visibility.Collapsed;
+            Message("填写密码和名称即可保存。关键词留空时，可在需要密码时手动选择。");
+            Secret.Focus();
+        }
+
+        private void DeleteEntry(object sender, RoutedEventArgs e)
+        {
+            if (!(Favorites.SelectedItem is Row row)) return;
+            string name = row.Name;
             if (MessageBox.Show(this, $"删除本机保存的“{name}”？", Title, MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
             try
             {
                 store.Set(name, null);
                 Refresh();
-                Reset(sender, e);
+                NewEntry(sender, e);
+                Message("已删除此项。", "Accent");
             }
-            catch (Exception) { Warn("无法删除，请检查密码库文件权限。"); }
+            catch (Exception) { Message("删除失败，请检查密码库文件权限。", "Warning"); }
         }
 
         private void Save(object sender, RoutedEventArgs e)
         {
-            string name = Profiles.Text.Trim();
-            if (name.Length == 0 || name.Length > 60) { Warn("请输入 1 到 60 个字的方案名。"); return; }
-            string[] values = fields.Select(field => field.Password).ToArray();
-            if (values.All(string.IsNullOrEmpty)) { Warn("请至少填写一层密码。"); return; }
-            if (store.Get(name) != null &&
-                MessageBox.Show(this, $"更新本机保存的“{name}”？", Title, MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
-            try { store.Set(name, values); }
-            catch (Exception) { Warn("保存失败，可以选择仅本次使用。"); return; }
-            Apply(sender, e);
+            string name = EntryName.Text.Trim();
+            if (name.Length == 0) { Message("请为密码取一个名称。", "Warning"); EntryName.Focus(); return; }
+            if (Favorites.SelectedItem == null && store.Get(name) != null)
+            {
+                Message("名称已存在，请在左侧选择该项进行修改，或换一个名称。", "Warning");
+                return;
+            }
+            if (Keyword.Text.Trim() == "*") { Message("如需默认密码，请勾选下方选项。", "Warning"); return; }
+            try
+            {
+                store.Set(name, Secret.Password, DefaultChoice.IsChecked == true ? "*" : Keyword.Text);
+                Refresh(name);
+                Message("已加密保存。可继续新增，或选择本次要用的密码。", "Accent");
+            }
+            catch (ArgumentException ex) { Message(ex.Message, "Warning"); }
+            catch (Exception) { Message("保存失败，请检查密码库文件权限。仍可使用本次输入。", "Warning"); }
         }
 
         private void Apply(object sender, RoutedEventArgs e)
         {
-            if (depth > 0 && !fields.Take(depth).Any(field => field.Password.Length > 0))
+            if (Secret.Password.Length == 0)
             {
-                Warn($"请填写第 {depth} 层的密码，或选择跳过此包。");
+                Message("请填写密码或选择已保存的密码。", "Warning");
+                Secret.Focus();
                 return;
             }
-            for (int i = 0; i < fields.Length; i++) target[i] = fields[i].Password;
+            Choice = Secret.Password;
             DialogResult = true;
         }
     }

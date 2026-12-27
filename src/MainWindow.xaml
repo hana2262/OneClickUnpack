@@ -56,10 +56,10 @@
           </DockPanel>
           <TextBlock Grid.Row="2" Text="解压密码" VerticalAlignment="Center"/>
           <DockPanel Grid.Row="2" Grid.Column="1">
-            <Button x:Name="Library" DockPanel.Dock="Right" Click="EditPasswords" Content="分层密码库" Margin="8,0,0,0" Height="38"/>
+            <Button x:Name="Library" DockPanel.Dock="Right" Click="EditPasswords" Content="常用密码库" Margin="8,0,0,0" Height="38"/>
             <Border Style="{StaticResource Field}">
             <Grid>
-              <TextBlock x:Name="Placeholder" Text="可留空，需要时再输入" VerticalAlignment="Center" Foreground="{StaticResource Muted}" IsHitTestVisible="False"/>
+              <TextBlock x:Name="Placeholder" Text="留空自动匹配文件名或使用默认密码" VerticalAlignment="Center" Foreground="{StaticResource Muted}" IsHitTestVisible="False"/>
               <PasswordBox x:Name="Secret" PasswordChanged="PasswordChanged" AutomationProperties.Name="解压密码"
                            Padding="0" Background="Transparent" VerticalContentAlignment="Center" BorderThickness="0" MaxLength="256"/>
             </Grid>

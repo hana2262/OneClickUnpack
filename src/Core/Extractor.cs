@@ -22,7 +22,8 @@ namespace OneClickUnpack
         private readonly Action<string> log;
         private readonly Action<int> progress;
         private readonly CancellationToken token;
-        public readonly string[] Passwords = new string[MaxDepth];
+        public PasswordStore Store { get; set; }
+        private string taskPassword;
         private int attempts;
         public bool Recursive = true;
         public Func<string, int, bool, string> AskPassword;
@@ -39,7 +40,7 @@ namespace OneClickUnpack
         public ExtractionResult Run(string[] inputs, string outputParent, string password)
         {
             Result = new ExtractionResult();
-            Passwords[0] = password;
+            taskPassword = password;
             attempts = 0;
             try
             {
@@ -51,7 +52,7 @@ namespace OneClickUnpack
                 {
                     if (LimitReached()) break;
                     string parent = string.IsNullOrEmpty(outputParent) ? Path.GetDirectoryName(group.Entry) : Path.GetFullPath(outputParent);
-                    Unpack(group, parent, 1);
+                    Unpack(group, parent, 1, taskPassword, !string.IsNullOrEmpty(password));
                 }
                 return Result;
             }
@@ -60,7 +61,7 @@ namespace OneClickUnpack
                 Error(ex.Message);
                 return Result;
             }
-            finally { Array.Clear(Passwords, 0, Passwords.Length); }
+            finally { taskPassword = null; }
         }
 
         private static bool IsFileError(Exception ex)
@@ -82,7 +83,7 @@ namespace OneClickUnpack
             return true;
         }
 
-        private void Unpack(Archive archive, string parent, int depth)
+        private void Unpack(Archive archive, string parent, int depth, string inherited, bool manual = false)
         {
             token.ThrowIfCancellationRequested();
             attempts++;
@@ -98,7 +99,14 @@ namespace OneClickUnpack
                     throw new InvalidDataException("请直接选择原始压缩包，不能使用链接。");
                 Directory.CreateDirectory(parent);
                 string output;
-                string password = PasswordFor(depth);
+                string password = inherited;
+                if (!manual && Store != null)
+                {
+                    string match = Store.Match(file, out bool ambiguous);
+                    if (ambiguous) password = null;
+                    else if (match != null && (Store.Keyword(match) != "*" || string.IsNullOrEmpty(inherited)))
+                        password = Store.Get(match);
+                }
                 while (true)
                 {
                     try
@@ -111,10 +119,15 @@ namespace OneClickUnpack
                     {
                         string answer = AskPassword(file, depth, !string.IsNullOrEmpty(password));
                         if (string.IsNullOrEmpty(answer)) throw;
-                        Passwords[depth - 1] = password = answer;
+                        password = answer;
+                        manual = true;
                     }
                 }
-                if (depth == 1) Result.Outputs.Add(output);
+                if (depth == 1)
+                {
+                    Result.Outputs.Add(output);
+                    if (manual) taskPassword = password;
+                }
                 Result.Completed++;
                 progress(100);
                 log("已解压 · " + output);
@@ -133,17 +146,10 @@ namespace OneClickUnpack
                 foreach (var child in children)
                 {
                     if (LimitReached()) break;
-                    Unpack(child, Path.GetDirectoryName(child.Entry), depth + 1);
+                    Unpack(child, Path.GetDirectoryName(child.Entry), depth + 1, password);
                 }
             }
             catch (Exception ex) when (IsFileError(ex)) { Error(file + " · " + ex.Message); }
-        }
-
-        public string PasswordFor(int depth)
-        {
-            for (int i = depth - 1; i >= 0; i--)
-                if (!string.IsNullOrEmpty(Passwords[i])) return Passwords[i];
-            return "";
         }
 
         private string ExtractToNewFolder(Archive archive, string parent, string password)
