@@ -88,7 +88,8 @@ namespace OneClickUnpack
             attempts++;
             string file = Path.GetFileName(archive.Entry);
             progress(-1);
-            log($"第 {depth} 层 · {file}");
+            string detected = archive.DetectedFormat == null ? "" : $"（文件头为 {archive.DetectedFormat}）";
+            log($"第 {depth} 层 · {file}{detected}");
             try
             {
                 if (!File.Exists(archive.Entry))

@@ -59,12 +59,57 @@ namespace OneClickUnpack
             string protectedBundle = Pack("嵌套加密.zip", "加密文件名.7z");
             string lockedMiddle = Pack("加密中层.7z", "加密文件名.7z", "-mhe=on", headerPass);
             string lockedOuter = Pack("多重加密.zip", "加密中层.7z", "-mem=AES256", zipPass);
+            string mixed = Directory.CreateDirectory(Path.Combine(source, "混合下载")).FullName;
+            string jpg = Path.Combine(mixed, "实际是加密包.jpg");
+            string bare = Path.Combine(mixed, "没后缀的包");
+            File.Copy(encrypted7z, jpg);
+            File.Copy(inner, bare);
+            using (var image = new System.Drawing.Bitmap(2, 2))
+                image.Save(Path.Combine(mixed, "真实图片.jpg"), System.Drawing.Imaging.ImageFormat.Jpeg);
+            File.WriteAllText(Path.Combine(mixed, "说明.txt"), "sample");
+            File.Copy(jpg, Path.Combine(source, "单一文件.jpg"));
+            string onlyJpg = Pack("仅含改名包.zip", "单一文件.jpg");
+            Pack("混合中层.7z", "混合下载");
+            string wrapped = Pack("混合外层.zip", "混合中层.7z");
+            string assets = Directory.CreateDirectory(Path.Combine(source, "资源")).FullName;
+            foreach (string ext in new[] { ".jar", ".apk", ".pak", ".docx" })
+                File.Copy(inner, Path.Combine(assets, "保留" + ext));
+            string resources = Pack("包含资源.zip", "资源");
             string unsafeZip = Path.Combine(source, "越界.zip");
             using (var archive = new ZipArchive(File.Create(unsafeZip), ZipArchiveMode.Create))
                 archive.CreateEntry("../escaped.txt").Open().Dispose();
             var originals = Directory.GetFiles(source, "*", SearchOption.AllDirectories)
                 .ToDictionary(path => path, File.ReadAllBytes);
 
+            Test("ZIP 唯一内层是改名为 JPG 的加密 7z", () =>
+            {
+                var extractor = new Extractor(sevenZip, _ => { }, _ => { }, CancellationToken.None);
+                extractor.Passwords[1] = headerPass;
+                var result = extractor.Run(new[] { onlyJpg }, Output(), "");
+                Check(result.Completed == 2 && !result.Errors.Any(), $"应解开两层，实际 {result.Completed} 层");
+                VerifyFile(result.Outputs.Single(), "单一文件.jpg", originals[jpg]);
+                VerifyFile(result.FinalFolders.Single(), Payload, Data);
+            });
+            Test("直接选择改名为 JPG 的 7z", () => Run(new[] { jpg }, password: headerPass));
+            Test("直接选择无后缀 ZIP", () => Run(new[] { bare }));
+            Test("目录识别改名包和无后缀包，跳过真图片及说明", () =>
+                Run(new[] { mixed }, count: 2, password: headerPass));
+            Test("多层目录识别改名包和无后缀包，保留普通文件", () =>
+            {
+                var extractor = new Extractor(sevenZip, _ => { }, _ => { }, CancellationToken.None);
+                extractor.Passwords[2] = headerPass;
+                var result = extractor.Run(new[] { wrapped }, Output(), "");
+                Check(result.Completed == 4 && result.FinalFolders.Count == 2 && !result.Errors.Any(), "多层识别错误");
+                foreach (string leaf in result.FinalFolders) VerifyFile(leaf, Payload, Data);
+                foreach (string file in Directory.GetFiles(mixed))
+                    VerifyFile(result.Outputs.Single(), Path.GetFileName(file), originals[file]);
+            });
+            Test("不递归拆开使用 ZIP 格式的 JAR、APK、PAK 和 DOCX", () =>
+            {
+                string output = Run(new[] { resources }, filesPerOutput: 0).Single();
+                foreach (string file in Directory.GetFiles(assets))
+                    VerifyFile(output, Path.GetFileName(file), originals[file]);
+            });
             Test("三层嵌套和中间卷", () =>
             {
                 string output = Run(new[] { parts[1] }).Single();

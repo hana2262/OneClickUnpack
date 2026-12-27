@@ -19,6 +19,8 @@
 | `游戏.z01`、`游戏.z02`、`游戏.zip` | `游戏.z02` | `游戏.zip` |
 
 - 缺卷时先把文件下齐，保留原文件名。选中整组也只解压一次。
+- 如果之前解到一个很大的 `.jpg` 就停止了，可以把这个文件直接拖进新版，无需改名或重解前几层。
+- 程序会检查无后缀文件和 `.jpg`、`.jpeg`、`.png`、`.gif`、`.webp`、`.bmp`、`.txt` 文件的开头。识别到 RAR、ZIP 或 7Z 的文件头后会交给 7-Zip 验证，在记录中注明实际格式。普通图片、文本以及 APK、JAR、PAK、DOCX 等资源文件不会因此被展开。
 - 可一次选择多个压缩包。拖入文件夹时只找该目录第一层的包，避免误扫整个下载目录。解出的内容会继续扫描子目录。
 - 想只解一层，可以取消勾选 **自动解压内层压缩包**。有些游戏本身会用 ZIP 存放运行资源，保留原包有助于保持文件结构。
 
@@ -53,7 +55,7 @@
 
 如果 7-Zip 安装在其他目录，使用 `-SevenZip 'D:\Tools\7-Zip\7z.exe'` 指定。脚本下载并校验固定版本的官方安装包和源码归档，提取所需文件后编译。输出为 `artifacts\bin\OneClickUnpack.exe`。测试在 `artifacts\tests` 中生成独立样本，不读取个人下载目录。
 
-`tests/Integration.cs` 覆盖分卷去重、多层密码、密码库读写、缺卷、损坏、取消、越界路径及原件完整性。另用 [rarfile 的 RAR 样本](https://github.com/markokr/rarfile/tree/d2f7df6fc843dae356fd6b0a85971dc36fd6e757/test/files) 和 [Apache Commons Compress 的分卷 ZIP 样本](https://github.com/apache/commons-compress/tree/2336ed171aad62d9ee93993b62149813912f9f84/src/test/resources/COMPRESS-477/split_zip_created_by_winrar) 验证了上表中的传统分卷。外部样本未随仓库分发。
+`tests/Integration.cs` 覆盖分卷去重、改名包识别、普通资源跳过、多层密码、密码库读写、缺卷、损坏、取消、越界路径及原件完整性。另用 [rarfile 的 RAR 样本](https://github.com/markokr/rarfile/tree/d2f7df6fc843dae356fd6b0a85971dc36fd6e757/test/files) 和 [Apache Commons Compress 的分卷 ZIP 样本](https://github.com/apache/commons-compress/tree/2336ed171aad62d9ee93993b62149813912f9f84/src/test/resources/COMPRESS-477/split_zip_created_by_winrar) 验证了上表中的传统分卷。外部样本未随仓库分发。
 
 ## 第三方组件
 

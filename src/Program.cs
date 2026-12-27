@@ -5,7 +5,7 @@ using System.Windows;
 
 [assembly: AssemblyTitle("一键解压器")]
 [assembly: AssemblyProduct("OneClickUnpack")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.0.1.0")]
 
 namespace OneClickUnpack
 {
@@ -21,7 +21,7 @@ namespace OneClickUnpack
 
         public static string License()
         {
-            string text = "OneClickUnpack 1.0.0  ·  Windows x64\r\n\r\n" +
+            string text = "OneClickUnpack 1.0.1  ·  Windows x64\r\n\r\n" +
                 "本程序内置原版 7-Zip 26.06 的 7z.exe 与 7z.dll，遵循 GNU LGPL 及下列许可条款。\r\n" +
                 "主页  https://www.7-zip.org/\r\n" +
                 "对应源码  https://github.com/ip7z/7zip/releases/download/26.06/7z2606-src.7z\r\n\r\n";
