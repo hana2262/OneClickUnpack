@@ -1,0 +1,11 @@
+/artifacts/
+.vs/
+bin/
+obj/
+*.user
+*.suo
+profiles.dat*
+*.log
+*.zip
+*.rar
+*.7z

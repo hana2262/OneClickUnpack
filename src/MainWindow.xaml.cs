@@ -1,0 +1,262 @@
+using Microsoft.Win32;
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+
+namespace OneClickUnpack
+{
+    public partial class MainWindow : Window
+    {
+        private string[] inputs = new string[0];
+        private readonly string[] passwords = new string[Extractor.MaxDepth];
+        private readonly List<string> history = new List<string>();
+        private string destination, resultPath;
+        private CancellationTokenSource cancel;
+        private bool closing;
+
+        public MainWindow(string[] args)
+        {
+            InitializeComponent();
+            MaxHeight = SystemParameters.WorkArea.Height;
+            var icon = new IconBitmapDecoder(new Uri("pack://application:,,,/OneClickUnpack;component/App.ico"),
+                BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+            BoxArt.Source = icon.Frames.OrderByDescending(f => f.PixelWidth).First();
+            if (args.Length > 0) SelectInputs(args);
+        }
+
+        private void SelectInputs(string[] paths)
+        {
+            inputs = paths;
+            bool any = paths.Length > 0;
+            Selection.Text = any ? Path.GetFileName(paths[0].TrimEnd('\\')) : "把压缩包或文件夹拖到这里";
+            if (any && Selection.Text.Length == 0) Selection.Text = paths[0];
+            if (paths.Length > 1) Selection.Text += $" 等 {paths.Length} 项";
+            Selection.ToolTip = any ? string.Join("\n", paths.Take(12)) : null;
+            Hint.Text = !any ? "分卷放在同一目录，拖入任意一卷即可" :
+                Directory.Exists(paths[0]) ? "将查找所选目录第一层的压缩包" : "自动匹配同目录分卷，同组只解压一次";
+            Start.IsEnabled = any;
+            Start.Content = "一键解压";
+            ClearSelection.Visibility = any ? Visibility.Visible : Visibility.Collapsed;
+            OpenFolder.Visibility = Details.Visibility = Visibility.Collapsed;
+            SetStatus(any ? "准备就绪" : "支持 ZIP、RAR 和 7Z");
+        }
+
+        private void ClearFiles(object sender, RoutedEventArgs e)
+        {
+            SelectInputs(new string[0]);
+            ClearSecrets();
+        }
+
+        private void PickFiles(object sender, RoutedEventArgs e)
+        {
+            var dialog = new OpenFileDialog { Multiselect = true, Title = "选择压缩包或任意分卷",
+                Filter = "所有文件（可选任意分卷）|*.*|常用压缩包|*.7z;*.rar;*.zip;*.001;*.z01;*.r00" };
+            if (dialog.ShowDialog(this) == true) SelectInputs(dialog.FileNames);
+        }
+
+        private string Folder(string description)
+        {
+            using (var dialog = new System.Windows.Forms.FolderBrowserDialog { Description = description })
+            {
+                return dialog.ShowDialog() == System.Windows.Forms.DialogResult.OK ? dialog.SelectedPath : null;
+            }
+        }
+
+        private void PickFolder(object sender, RoutedEventArgs e)
+        {
+            string path = Folder("选择存放压缩包的文件夹（只扫描第一层）");
+            if (path != null) SelectInputs(new[] { path });
+        }
+
+        private void ChooseDestination(object sender, RoutedEventArgs e)
+        {
+            string path = Folder("选择保存位置，每组压缩包会新建独立目录");
+            if (path == null) return;
+            Destination.Text = destination = path;
+            Destination.ToolTip = path;
+            ResetFolder.Visibility = Visibility.Visible;
+        }
+
+        private void RestoreDefault(object sender, RoutedEventArgs e)
+        {
+            destination = null;
+            Destination.Text = "在压缩包旁新建同名文件夹";
+            Destination.ToolTip = null;
+            ResetFolder.Visibility = Visibility.Collapsed;
+        }
+
+        private void EditPasswords(object sender, RoutedEventArgs e)
+        {
+            passwords[0] = Secret.Password;
+            if (new PasswordWindow(this, passwords).ShowDialog() != true) return;
+            Secret.Password = passwords[0];
+            Library.Content = passwords.Skip(1).Any(p => !string.IsNullOrEmpty(p)) ? "分层密码已设" : "分层密码库";
+        }
+
+        private void PasswordChanged(object sender, RoutedEventArgs e)
+        {
+            Placeholder.Visibility = Secret.Password.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private void ClearSecrets()
+        {
+            Secret.Clear();
+            Array.Clear(passwords, 0, passwords.Length);
+            Library.Content = "分层密码库";
+        }
+
+        private void DragFiles(object sender, DragEventArgs e)
+        {
+            bool valid = cancel == null && e.Data.GetDataPresent(DataFormats.FileDrop);
+            e.Effects = valid ? DragDropEffects.Copy : DragDropEffects.None;
+            if (valid) DropArea.Fill = (Brush)FindResource("Selected");
+            e.Handled = true;
+        }
+
+        private void LeaveFiles(object sender, DragEventArgs e) => DropArea.Fill = (Brush)FindResource("Panel");
+
+        private void DropFiles(object sender, DragEventArgs e)
+        {
+            LeaveFiles(sender, e);
+            if (cancel == null && e.Data.GetData(DataFormats.FileDrop) is string[] paths) SelectInputs(paths);
+            e.Handled = true;
+        }
+
+        private void SetStatus(string text, string color = "Muted")
+        {
+            Status.Text = text;
+            Status.ToolTip = text;
+            Status.Foreground = (Brush)FindResource(color);
+        }
+
+        private void Log(string text)
+        {
+            history.Add(text);
+            SetStatus(text);
+        }
+
+        private void StopTask()
+        {
+            cancel.Cancel();
+            Start.IsEnabled = false;
+            SetStatus("正在取消并清理临时文件…");
+        }
+
+        private async void StartOrCancel(object sender, RoutedEventArgs e)
+        {
+            if (cancel != null) { StopTask(); return; }
+            cancel = new CancellationTokenSource();
+            var token = cancel.Token;
+            var recursive = Nested.IsChecked == true;
+            passwords[0] = Secret.Password;
+            Options.IsEnabled = false;
+            OpenFolder.Visibility = About.Visibility = Details.Visibility = Visibility.Collapsed;
+            Start.Content = "取消解压";
+            Start.IsDefault = false;
+            Progress.Visibility = Visibility.Visible;
+            Progress.IsIndeterminate = true;
+            resultPath = null;
+            history.Clear();
+            SetStatus("正在准备…");
+            Extractor job = null;
+            try
+            {
+                var result = await Task.Run(() =>
+                {
+                    using (var files = new EngineFiles())
+                    {
+                        job = new Extractor(files.Unpack(), line => Dispatcher.Invoke(() => Log(line)),
+                            value => Dispatcher.Invoke(() =>
+                            {
+                                Progress.IsIndeterminate = value < 0;
+                                Progress.Value = Math.Max(0, value);
+                            }), token) { Recursive = recursive };
+                        passwords.CopyTo(job.Passwords, 0);
+                        job.AskPassword = (name, depth, retry) => Dispatcher.Invoke(() =>
+                        {
+                            token.ThrowIfCancellationRequested();
+                            var prompt = new PasswordWindow(this, job.Passwords, depth, name, retry);
+                            return prompt.ShowDialog() == true ? job.PasswordFor(depth) : null;
+                        });
+                        return job.Run(inputs, destination, passwords[0]);
+                    }
+                });
+                if (result.Errors.Count == 0) SetStatus($"解压完成 · 共 {result.Completed} 个压缩包", "Accent");
+                else if (result.Completed == 0) SetStatus(result.Errors[0], "Warning");
+                else SetStatus($"已解压 {result.Completed} 个，{result.Errors.Count} 项未完成", "Warning");
+            }
+            catch (OperationCanceledException) { SetStatus("已取消，已完成的结果保留"); }
+            catch (Exception ex)
+            {
+                history.Add(ex.Message);
+                SetStatus("解压中断，请查看记录", "Warning");
+            }
+            finally
+            {
+                var outputs = job?.Result?.Outputs;
+                if (outputs != null && outputs.Count > 0)
+                {
+                    bool single = job.Result.Errors.Count == 0 && job.Result.FinalFolders.Count == 1 && !token.IsCancellationRequested;
+                    resultPath = single ? job.Result.FinalFolders[0] :
+                        outputs.Count == 1 ? outputs[0] : Path.GetDirectoryName(outputs[0]);
+                    OpenFolder.Content = single && job.Result.Completed > 1 ? "打开最内层" : "打开结果";
+                    OpenFolder.Visibility = Visibility.Visible;
+                    OpenFolder.ToolTip = resultPath;
+                }
+                ClearSecrets();
+                Options.IsEnabled = true;
+                Progress.Visibility = Visibility.Collapsed;
+                About.Visibility = Visibility.Visible;
+                Details.Visibility = history.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+                Start.Content = "再次解压";
+                Start.IsEnabled = true;
+                Start.IsDefault = true;
+                cancel.Dispose();
+                cancel = null;
+                if (closing) Close();
+            }
+        }
+
+        private void OnClosing(object sender, CancelEventArgs e)
+        {
+            if (cancel == null) return;
+            e.Cancel = true;
+            closing = true;
+            StopTask();
+        }
+
+        private void OpenResult(object sender, RoutedEventArgs e)
+        {
+            if (!Directory.Exists(resultPath)) { SetStatus("结果文件夹不存在", "Warning"); return; }
+            try { Process.Start(new ProcessStartInfo(resultPath) { UseShellExecute = true, Verb = "open" }); }
+            catch (Win32Exception) { SetStatus("无法打开目录，请在记录中查看路径", "Warning"); }
+        }
+
+        private void ViewLog(object sender, RoutedEventArgs e) => ShowText("本次解压记录", string.Join("\r\n\r\n", history));
+        private void ViewAbout(object sender, RoutedEventArgs e) => ShowText("关于与许可", Program.License());
+
+        private void ShowText(string title, string text)
+        {
+            new Window
+            {
+                Owner = this, Title = title, Width = 610, Height = 438, ShowInTaskbar = false,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Content = new TextBox
+                {
+                    IsReadOnly = true, Padding = new Thickness(18), BorderThickness = new Thickness(0),
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto, TextWrapping = TextWrapping.Wrap,
+                    Text = text, FontFamily = FontFamily, FontSize = 14
+                }
+            }.ShowDialog();
+        }
+    }
+}
