@@ -66,9 +66,21 @@
             </Border>
           </DockPanel>
           <DockPanel Grid.Row="3" Grid.ColumnSpan="2" Margin="0,16,0,0">
-            <TextBlock Text="保留原包和中间压缩包" FontSize="13" Foreground="{StaticResource Muted}" DockPanel.Dock="Right" VerticalAlignment="Center"/>
+            <TextBlock Text="始终保留原压缩包" FontSize="13" Foreground="{StaticResource Muted}" DockPanel.Dock="Right" VerticalAlignment="Center"/>
             <CheckBox x:Name="Nested" IsChecked="True" VerticalContentAlignment="Center" Cursor="Hand"
                       Foreground="{StaticResource Ink}" HorizontalAlignment="Left" Padding="5,0,0,0" Content="自动解压内层压缩包"/>
+            <CheckBox x:Name="FastMode" IsChecked="True" IsEnabled="{Binding IsChecked, ElementName=Nested}"
+                      VerticalContentAlignment="Center" Cursor="Hand" HorizontalAlignment="Left"
+                      Foreground="{StaticResource Ink}" Margin="22,0,0,0" Padding="5,0,0,0" Content="减少中间文件"
+                      ToolTip="仅在外层只含压缩包时尝试省去中间文件。原包始终保留，关闭后保留每层压缩包。">
+              <CheckBox.Style>
+                <Style TargetType="CheckBox">
+                  <Style.Triggers>
+                    <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.55"/></Trigger>
+                  </Style.Triggers>
+                </Style>
+              </CheckBox.Style>
+            </CheckBox>
           </DockPanel>
         </Grid>
       </StackPanel>
@@ -76,8 +88,13 @@
       <Grid Margin="0,16,0,0">
         <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
         <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
-          <TextBlock x:Name="Status" Text="支持 ZIP、RAR 和 7Z" TextTrimming="CharacterEllipsis" Foreground="{StaticResource Muted}"/>
+          <DockPanel>
+            <TextBlock x:Name="Percent" DockPanel.Dock="Right" Foreground="{StaticResource Accent}" FontWeight="SemiBold" Margin="6,0,0,0"/>
+            <TextBlock x:Name="Status" Text="支持 ZIP、RAR 和 7Z" TextTrimming="CharacterEllipsis" Foreground="{StaticResource Muted}"/>
+          </DockPanel>
           <ProgressBar x:Name="Progress" Height="5" Margin="0,7,0,0" Foreground="{StaticResource Accent}" Background="{StaticResource Inactive}" BorderThickness="0" Visibility="Collapsed"/>
+          <TextBlock x:Name="TransferInfo" Margin="0,5,0,0" FontSize="13" Foreground="{StaticResource Muted}"
+                     Visibility="Collapsed" ToolTip="速度和预计剩余时间仅针对当前阶段，不包含尚未展开的内层压缩包。"/>
           <StackPanel Orientation="Horizontal" Margin="-8,0,0,-4">
             <Button x:Name="Details" Style="{StaticResource Quiet}" Click="ViewLog" Content="查看记录" Visibility="Collapsed"/>
             <Button x:Name="About" Style="{StaticResource Quiet}" Click="ViewAbout" Content="关于与许可"/>

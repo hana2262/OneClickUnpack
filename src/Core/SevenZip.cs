@@ -20,6 +20,7 @@ namespace OneClickUnpack
         private static readonly Regex Percent = new Regex(@"^\s*(\d{1,3})%");
         private static readonly Regex UnixLink = new Regex(@"^Attributes = .*l[rwx-]{9}");
         private static readonly Regex Device = new Regex(@"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)", RegexOptions.IgnoreCase);
+        internal static bool ReservedName(string part) => Device.IsMatch(part);
 
         public SevenZip(string exe, CancellationToken token)
         {
@@ -27,9 +28,10 @@ namespace OneClickUnpack
             this.token = token;
         }
 
-        public void Check(string entry, string parent, string password)
+        public long Check(string entry, string parent, string password, out bool canStream)
         {
             long size = 0;
+            string item = null;
             int count = 0;
             bool listing = false, supported = false, encrypted = false;
             Run("l -slt -bsp0", entry, password, line =>
@@ -48,7 +50,7 @@ namespace OneClickUnpack
                 if (line.StartsWith("Path = ", StringComparison.Ordinal))
                 {
                     if (++count > 500000) throw new InvalidDataException("单个压缩包的文件数超过 50 万，已停止。");
-                    string name = line.Substring(7);
+                    string name = item = line.Substring(7);
                     if (name.StartsWith("\\") || name.StartsWith("/") || name.Contains(":"))
                         throw new InvalidDataException("包内包含绝对路径或数据流，已停止。");
                     foreach (string part in name.Split('\\', '/'))
@@ -76,12 +78,25 @@ namespace OneClickUnpack
             string root = Path.GetPathRoot(parent);
             if (!root.StartsWith(@"\\") && size > new DriveInfo(root).AvailableFreeSpace - 128L * 1024 * 1024)
                 throw new IOException($"磁盘空间不足。本层需约 {size / 1073741824.0:F2} GB，另预留 128 MB。");
+            canStream = !encrypted && count == 1 && size > 0 && Archive.CanStream(item);
+            return size;
         }
 
-        public void Extract(string entry, string dest, string password, Action<int> progress)
+        public void Pipe(string entry, string password, Action<Stream> consume)
         {
+            Run("x -so -bso0 -bsp0 -snl- -snh- -sns-", entry, password, null, consume);
+        }
+
+        public void Extract(string entry, string dest, string password, Action<int> progress, Action<long> transferred)
+        {
+            string command = "x -y -aou -snz -snl- -snh- -sns- -o\"" + dest + "\"";
+            if (transferred != null)
+            {
+                Run(command + " -bso0 -bsp0", entry, password, null, transferred: transferred);
+                return;
+            }
             int last = -1;
-            Run("x -y -aou -snz -snl- -snh- -sns- -bsp1 -o\"" + dest + "\"", entry, password, line =>
+            Run(command + " -bsp1", entry, password, line =>
             {
                 Match match = Percent.Match(line);
                 if (!match.Success) return;
@@ -90,7 +105,8 @@ namespace OneClickUnpack
             });
         }
 
-        private void Run(string command, string entry, string password, Action<string> read)
+        private void Run(string command, string entry, string password, Action<string> read,
+            Action<Stream> consume = null, Action<long> transferred = null)
         {
             var info = new ProcessStartInfo
             {
@@ -122,11 +138,25 @@ namespace OneClickUnpack
                         // No password in process arguments, environment, or logs.
                         using (var input = new StreamWriter(process.StandardInput.BaseStream, new UTF8Encoding(false)))
                             input.WriteLine(password ?? "");
-                        string line;
-                        while ((line = process.StandardOutput.ReadLine()) != null)
+                        if (consume != null) consume(process.StandardOutput.BaseStream);
+                        else if (transferred != null)
                         {
-                            token.ThrowIfCancellationRequested();
-                            read(line);
+                            var drain = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null);
+                            while (!process.WaitForExit(250))
+                            {
+                                token.ThrowIfCancellationRequested();
+                                if (GetProcessIoCounters(process.Handle, out var io)) transferred(io.Written);
+                            }
+                            drain.GetAwaiter().GetResult();
+                        }
+                        else
+                        {
+                            string line;
+                            while ((line = process.StandardOutput.ReadLine()) != null)
+                            {
+                                token.ThrowIfCancellationRequested();
+                                read(line);
+                            }
                         }
                         process.WaitForExit();
                     }
@@ -150,6 +180,12 @@ namespace OneClickUnpack
                 throw new InvalidDataException($"解压失败，请检查压缩包是否损坏、格式是否受支持或分卷是否齐全（7-Zip {process.ExitCode}）。");
             }
         }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct IoCounters { public long Reads, Writes, Other, BytesRead, Written, OtherBytes; }
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        private static extern bool GetProcessIoCounters(IntPtr handle, out IoCounters counters);
 
         private static void Stop(Process process)
         {

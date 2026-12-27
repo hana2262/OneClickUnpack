@@ -269,6 +269,34 @@ namespace OneClickUnpack
                     throw new Exception("未响应取消");
                 }
             });
+            Test("传输速度采样和剩余时间向上取整", () =>
+            {
+                var meter = new TransferMeter();
+                meter.Report(0, 1_200_000_000, 0);
+                meter.Report(50_000_000, 1_200_000_000, 0.25);
+                Check(meter.Describe(0.25) == TransferMeter.Sampling, "采样不足时提前给出了速度");
+                meter.Report(100_000_000, 1_200_000_000, 0.5);
+                string status = meter.Describe(0.5);
+                Check(status.StartsWith($"{200.0:F1} MB/s") && status.EndsWith("6 秒"), "速度或剩余时间不符");
+            });
+            Test("传输停滞、恢复和切换阶段时重置速度", () =>
+            {
+                var meter = new TransferMeter();
+                meter.Report(0, 100_000_000, 0);
+                meter.Report(20_000_000, 100_000_000, 1);
+                string idle = meter.Describe(5);
+                Check(idle.StartsWith("0 MB/s") && idle.Contains("待估算"), "停滞后仍显示旧速度或预计时间");
+                meter.Report(20_000_000, 100_000_000, 5);
+                meter.Report(25_000_000, 100_000_000, 5.5);
+                Check(meter.Describe(5.5).StartsWith($"{10.0:F1} MB/s"), "恢复后混入过期样本");
+                meter.Report(0, 100_000_000, 6);
+                Check(meter.Describe(6.1) == TransferMeter.Sampling, "字节数回退后未重新采样");
+                meter.Report(500_000, 0, 7);
+                Check(meter.Describe(7.1) == TransferMeter.Sampling, "阶段大小变化后未重新采样");
+                meter.Report(1_000_000, 0, 7.5);
+                Check(meter.Describe(7.5).Contains("大小未知"), "未知大小时给出了预计时间");
+            });
+            TestFastMode(zipPass);
             Test("所有源文件保持原样", () =>
             {
                 foreach (var pair in originals)
@@ -277,6 +305,193 @@ namespace OneClickUnpack
         }
 
         static string Output() => Directory.CreateDirectory(Path.Combine(root, "输出 " + passed)).FullName;
+
+        static void TestFastMode(string zipPass)
+        {
+            const string payload = "stream.bin";
+            var bytes = new byte[2 * 1024 * 1024 + 37];
+            new Random(721).NextBytes(bytes);
+            File.WriteAllBytes(Path.Combine(source, payload), bytes);
+            string leaf = Pack("fast-inner.zip", payload);
+            File.WriteAllText(Path.Combine(source, "fast-note.txt"), "keep");
+            string withNote = Pack("with-note.zip", "fast-*");
+            string two = Pack("double.zip", "fast-inner.zip");
+            string three = Pack("triple.zip", "double.zip");
+            byte[] innerBytes = File.ReadAllBytes(leaf);
+            byte[] middleBytes = File.ReadAllBytes(two);
+            bool available = StreamArchive.Available;
+            if (!available) Console.WriteLine("INFO  无流式解压组件，验证普通解压回退");
+
+            Extractor Fast() => new Extractor(sevenZip, _ => { }, _ => { }, CancellationToken.None) { FastMode = true };
+
+            string VerifyChain(string input, int depth, long skipped)
+            {
+                var extractor = Fast();
+                int updates = 0;
+                extractor.Transfer = (done, total) =>
+                {
+                    if (done > 0 && total >= done) updates++;
+                };
+                var result = extractor.Run(new[] { input }, Output(), "");
+                Check(!result.Errors.Any() && result.Completed == depth, "纯 ZIP 链解压或计数错误");
+                string top = result.Outputs.Single();
+                VerifyFile(top, payload, bytes);
+                if (available)
+                {
+                    Check(result.SkippedBytes == skipped, $"省写字节预期 {skipped}，实际 {result.SkippedBytes}");
+                    Check(result.FinalFolders.Single() == top && File.Exists(Path.Combine(top, payload)), "结果未直接写入顶层");
+                    Check(Directory.EnumerateFileSystemEntries(top).Count() == 1, "快速模式遗留中间文件或目录");
+                    Check(updates > 0, "未收到有效字节进度");
+                }
+                else
+                {
+                    Check(result.SkippedBytes == 0, "回退不应累计省写字节");
+                    VerifyFile(top, "fast-inner.zip", innerBytes);
+                }
+                return top;
+            }
+
+            Test("快速解压两层 ZIP，重复运行不覆盖", () =>
+            {
+                string first = VerifyChain(two, 2, innerBytes.LongLength);
+                string marker = Path.Combine(first, "keep.txt");
+                File.WriteAllText(marker, "keep");
+                string second = VerifyChain(two, 2, innerBytes.LongLength);
+                Check(first != second && File.ReadAllText(marker) == "keep", "覆盖了先前的结果");
+                VerifyFile(first, payload, bytes);
+            });
+            Test("快速解压三层 ZIP，累计省去两个中间包", () =>
+                VerifyChain(three, 3, innerBytes.LongLength + middleBytes.LongLength));
+            Test("内层同名文件回退后自动改名，保留两份内容", () =>
+            {
+                using (var zip = new ZipArchive(File.Create(Path.Combine(source, "duplicate.zip")), ZipArchiveMode.Create))
+                    foreach (byte value in new byte[] { 1, 2 })
+                        using (var file = zip.CreateEntry("duplicate.bin").Open()) file.WriteByte(value);
+                var input = Pack("wrapped-duplicate.zip", "duplicate.zip");
+                var result = Fast().Run(new[] { input }, Output(), "");
+                Check(!result.Errors.Any() && result.Completed == 2 && result.SkippedBytes == 0, "同名文件未回退");
+                var values = Directory.GetFiles(result.FinalFolders.Single(), "*.bin").Select(f => File.ReadAllBytes(f).Single());
+                Check(values.OrderBy(b => b).SequenceEqual(new byte[] { 1, 2 }), "同名文件未全部保留");
+            });
+            Test("内层仅含普通文本时直接写出", () =>
+            {
+                File.WriteAllBytes(Path.Combine(source, "regular.txt"), Data);
+                string zip = Pack("plain.zip", "regular.txt");
+                string input = Pack("wrapped-plain.zip", "plain.zip");
+                var result = Fast().Run(new[] { input }, Output(), "");
+                Check(!result.Errors.Any() && result.Completed == 2, "普通文本失败");
+                if (available) Check(result.SkippedBytes == new FileInfo(zip).Length, "把普通文本误当作新一层");
+                VerifyFile(result.FinalFolders.Single(), "regular.txt", Data);
+            });
+            Test("关闭快速模式保留两层中间包", () =>
+            {
+                var extractor = Fast();
+                extractor.FastMode = false;
+                var result = extractor.Run(new[] { three }, Output(), "");
+                Check(!result.Errors.Any() && result.Completed == 3 && result.SkippedBytes == 0, "关闭快速模式未生效");
+                string top = result.Outputs.Single();
+                VerifyFile(top, "double.zip", middleBytes);
+                VerifyFile(top, "fast-inner.zip", innerBytes);
+                VerifyFile(top, payload, bytes);
+            });
+            Test("快速模式仍尊重关闭递归", () =>
+            {
+                var extractor = Fast();
+                extractor.Recursive = false;
+                var result = extractor.Run(new[] { two }, Output(), "");
+                Check(!result.Errors.Any() && result.Completed == 1 && result.SkippedBytes == 0, "关闭递归时错误展开");
+                VerifyFile(result.Outputs.Single(), "fast-inner.zip", innerBytes);
+                VerifyFile(result.Outputs.Single(), payload, bytes, 0);
+            });
+            Test("快速解压收到传输进度后取消，清理临时结果", () =>
+            {
+                string output = Output();
+                using (var cancel = new CancellationTokenSource())
+                {
+                    var extractor = new Extractor(sevenZip, _ => { },
+                        p => { if (!available && p == 0) cancel.Cancel(); }, cancel.Token) { FastMode = true };
+                    extractor.Transfer = (done, _) => { if (done > 0) cancel.Cancel(); };
+                    try { extractor.Run(new[] { three }, output, ""); }
+                    catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+                    {
+                        Check(!Directory.EnumerateFileSystemEntries(output).Any(), "快速模式取消后仍有残留");
+                        return;
+                    }
+                    throw new Exception("未响应快速模式取消");
+                }
+            });
+            Test("加密内层回退并等待手动输入", () =>
+            {
+                string input = Pack("wrapped-secret.zip", "加密.zip");
+                var extractor = Fast();
+                int asked = 0;
+                extractor.AskPassword = (file, depth, retry) =>
+                {
+                    Check(++asked == 1 && file == "加密.zip" && depth == 2 && !retry, "加密内层提示错误");
+                    return zipPass;
+                };
+                var result = extractor.Run(new[] { input }, Output(), "");
+                Check(asked == 1 && !result.Errors.Any() && result.Completed == 2 && result.SkippedBytes == 0, "加密回退失败");
+                VerifyFile(result.Outputs.Single(), "加密.zip", File.ReadAllBytes(Path.Combine(source, "加密.zip")));
+                VerifyFile(result.Outputs.Single(), Payload, Data);
+            });
+            Test("外层同时包含说明和内包，保留所有文件", () =>
+            {
+                var result = Fast().Run(new[] { withNote }, Output(), "");
+                Check(!result.Errors.Any() && result.Completed == 2 && result.SkippedBytes == 0, "多文件回退错误");
+                string top = result.Outputs.Single();
+                VerifyFile(top, "fast-note.txt", Encoding.UTF8.GetBytes("keep"));
+                VerifyFile(top, "fast-inner.zip", innerBytes);
+                VerifyFile(top, payload, bytes);
+            });
+            Test("直接展开后仍发现混合目录里的改名包", () =>
+            {
+                File.Copy(leaf, Path.Combine(source, "mixed-asset.jpg"));
+                File.WriteAllText(Path.Combine(source, "mixed-note.txt"), "keep");
+                Pack("mixed.zip", "mixed-*");
+                var result = Fast().Run(new[] { Pack("wrapped-mixed.zip", "mixed.zip") }, Output(), "");
+                Check(!result.Errors.Any() && result.Completed == 3, "漏掉内部的改名包");
+                string top = result.Outputs.Single();
+                VerifyFile(top, "mixed-note.txt", Encoding.UTF8.GetBytes("keep"));
+                VerifyFile(top, "mixed-asset.jpg", innerBytes);
+                VerifyFile(top, payload, bytes);
+            });
+            Test("ZIP 中央目录含只读属性时回退保留属性", () =>
+            {
+                using (var zip = new ZipArchive(File.Create(Path.Combine(source, "readonly.zip")), ZipArchiveMode.Create))
+                {
+                    var item = zip.CreateEntry("readonly.bin");
+                    item.ExternalAttributes = (int)FileAttributes.ReadOnly;
+                    using (var file = item.Open()) file.WriteByte(1);
+                }
+                var result = Fast().Run(new[] { Pack("wrapped-readonly.zip", "readonly.zip") }, Output(), "");
+                Check(!result.Errors.Any() && result.Completed == 2 && result.SkippedBytes == 0, "未识别只读属性");
+                var path = Path.Combine(result.FinalFolders.Single(), "readonly.bin");
+                Check(new FileInfo(path).IsReadOnly, "只读属性丢失");
+                File.SetAttributes(path, FileAttributes.Normal);
+            });
+            Test("快速模式拒绝内层越界路径", () =>
+            {
+                string input = Pack("wrapped-unsafe.zip", "越界.zip");
+                var result = Fast().Run(new[] { input }, Output(), "");
+                Check(result.Errors.Any() && !Directory.EnumerateFiles(root, "escaped.txt", SearchOption.AllDirectories).Any(),
+                    "越界文件被写出或未报告错误");
+            });
+            Test("外层校验有效，拒绝内层数据 CRC 错误", () =>
+            {
+                // Change only the stored payload, then wrap it in a freshly checksummed ZIP.
+                byte[] damaged = (byte[])innerBytes.Clone();
+                Check(BitConverter.ToUInt16(damaged, 8) == 0, "CRC 样本需要存储模式");
+                int offset = 30 + BitConverter.ToUInt16(damaged, 26) + BitConverter.ToUInt16(damaged, 28);
+                damaged[offset + bytes.Length / 2] ^= 1;
+                File.WriteAllBytes(Path.Combine(source, "bad-crc.zip"), damaged);
+                string input = Pack("wrapped-crc.zip", "bad-crc.zip");
+                string output = Output();
+                var result = Fast().Run(new[] { input }, output, "");
+                Check(result.Errors.Any() && !Directory.EnumerateFiles(output, payload, SearchOption.AllDirectories).Any(),
+                    "CRC 错误未报告或已交付损坏文件");
+            });
+        }
 
         static Extractor WithPassword(string password, string keyword)
         {

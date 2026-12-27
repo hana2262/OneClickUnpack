@@ -11,6 +11,7 @@ namespace OneClickUnpack
         public readonly List<string> Outputs = new List<string>();
         public readonly List<string> Errors = new List<string>();
         public int Completed;
+        public long SkippedBytes;
         public readonly List<string> FinalFolders = new List<string>();
     }
 
@@ -26,6 +27,8 @@ namespace OneClickUnpack
         private string taskPassword;
         private int attempts;
         public bool Recursive = true;
+        public bool FastMode { get; set; }
+        public Action<long, long> Transfer { get; set; }
         public Func<string, int, bool, string> AskPassword;
         public ExtractionResult Result { get; private set; }
 
@@ -87,6 +90,7 @@ namespace OneClickUnpack
         {
             token.ThrowIfCancellationRequested();
             attempts++;
+            bool isRoot = depth == 1;
             string file = Path.GetFileName(archive.Entry);
             progress(-1);
             string detected = archive.DetectedFormat == null ? "" : $"（文件头为 {archive.DetectedFormat}）";
@@ -99,6 +103,7 @@ namespace OneClickUnpack
                     throw new InvalidDataException("请直接选择原始压缩包，不能使用链接。");
                 Directory.CreateDirectory(parent);
                 string output;
+                bool scan = Recursive;
                 string password = inherited;
                 if (!manual && Store != null)
                 {
@@ -111,8 +116,31 @@ namespace OneClickUnpack
                 {
                     try
                     {
-                        engine.Check(archive.Entry, parent, password);
-                        output = ExtractToNewFolder(archive, parent, password);
+                        long size = engine.Check(archive.Entry, parent, password, out bool canStream);
+                        int available = Math.Min(MaxDepth - depth, MaxArchives - attempts);
+                        bool direct = FastMode && Recursive && canStream && available > 0 &&
+                            !parent.StartsWith(@"\\") && StreamArchive.Available;
+                        try
+                        {
+                            output = ExtractToNewFolder(archive, parent, password, size, direct ? available : 0, out var chain);
+                            if (chain != null)
+                            {
+                                attempts += chain.Layers;
+                                Result.Completed += chain.Layers;
+                                Result.SkippedBytes += chain.SkippedBytes;
+                                depth += chain.Layers;
+                                scan = chain.NeedsScan;
+                                log($"已直接解开 {chain.Layers + 1} 层，省去 {chain.Layers} 个中间包。");
+                            }
+                        }
+                        catch (Exception ex) when (direct && !(ex is PasswordException) &&
+                            (IsFileError(ex) || ex is EntryPointNotFoundException || ex is DllNotFoundException))
+                        {
+                            token.ThrowIfCancellationRequested();
+                            progress(-1);
+                            log("无法直接展开，改用逐层解压 · " + file);
+                            output = ExtractToNewFolder(archive, parent, password, size, 0, out _);
+                        }
                         break;
                     }
                     catch (PasswordException) when (AskPassword != null)
@@ -123,7 +151,7 @@ namespace OneClickUnpack
                         manual = true;
                     }
                 }
-                if (depth == 1)
+                if (isRoot)
                 {
                     Result.Outputs.Add(output);
                     if (manual) taskPassword = password;
@@ -132,7 +160,7 @@ namespace OneClickUnpack
                 progress(100);
                 log("已解压 · " + output);
                 // Snapshot before processing so the next level's outputs aren't rediscovered.
-                var children = Recursive ? Archive.Find(new[] { output }, true, token) : null;
+                var children = scan ? Archive.Find(new[] { output }, true, token) : null;
                 if (children == null || children.Count == 0)
                 {
                     Result.FinalFolders.Add(output);
@@ -152,15 +180,34 @@ namespace OneClickUnpack
             catch (Exception ex) when (IsFileError(ex)) { Error(file + " · " + ex.Message); }
         }
 
-        private string ExtractToNewFolder(Archive archive, string parent, string password)
+        private string ExtractToNewFolder(Archive archive, string parent, string password, long size,
+            int directLevels, out StreamArchive chain)
         {
+            chain = null;
             string stage = Path.Combine(parent, ".unpack-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(stage);
             bool moved = false;
             try
             {
                 progress(0);
-                engine.Extract(archive.Entry, stage, password, progress);
+                Transfer?.Invoke(0, size);
+                if (directLevels > 0)
+                {
+                    var stream = new StreamArchive(archive.Entry, stage, size, token);
+                    log("正在直接展开内包 · " + Path.GetFileName(archive.Entry));
+                    engine.Pipe(archive.Entry, password, source => stream.Extract(source, size, directLevels, done =>
+                    {
+                        progress((int)(done * 100.0 / size));
+                        Transfer?.Invoke(done, size);
+                    }));
+                    chain = stream;
+                }
+                else
+                {
+                    engine.Extract(archive.Entry, stage, password, progress,
+                        Transfer == null ? (Action<long>)null : done => Transfer(Math.Min(done, size), size));
+                }
+                Transfer?.Invoke(size, size);
                 token.ThrowIfCancellationRequested();
                 string name = archive.Name.TrimEnd('.', ' ');
                 if (name.Length == 0) name = "解压结果";

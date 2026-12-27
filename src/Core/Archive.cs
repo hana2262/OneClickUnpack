@@ -15,6 +15,20 @@ namespace OneClickUnpack
         private static readonly Regex Standard = new Regex(@"\.(zip|rar|7z)$", Options);
         private static readonly Regex Disguised = new Regex(@"^\.(jpe?g|png|gif|webp|bmp|txt)$", Options);
 
+        public static bool CanStream(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name.IndexOfAny(new[] { '\\', '/' }) >= 0 || Part.IsMatch(name)) return false;
+            string ext = Path.GetExtension(name);
+            return ext.Equals(".zip", StringComparison.OrdinalIgnoreCase) ||
+                   ext.Equals(".rar", StringComparison.OrdinalIgnoreCase) || Disguised.IsMatch(ext) || ext.Length == 0;
+        }
+
+        public static bool MayContainArchive(string path, byte[] buffer, int length)
+        {
+            return Standard.IsMatch(path) || Legacy.IsMatch(path) || Numbered.IsMatch(path) ||
+                DetectFormat(buffer, length) != null;
+        }
+
         public readonly string Entry;
         public readonly string Name;
         public readonly string DetectedFormat;
@@ -87,7 +101,11 @@ namespace OneClickUnpack
             }
             catch (IOException) { return null; }
             catch (UnauthorizedAccessException) { return null; }
+            return DetectFormat(bytes, length);
+        }
 
+        private static string DetectFormat(byte[] bytes, int length)
+        {
             uint header = BitConverter.ToUInt32(bytes, 0);
             if (length >= 4 && (header == 0x04034B50 || header == 0x06054B50)) return "ZIP";
             if (length >= 6 && header == 0xAFBC7A37 && bytes[4] == 0x27 && bytes[5] == 0x1C) return "7Z";

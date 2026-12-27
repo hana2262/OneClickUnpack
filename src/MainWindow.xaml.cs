@@ -11,6 +11,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 
 namespace OneClickUnpack
 {
@@ -22,6 +23,10 @@ namespace OneClickUnpack
         private string destination, resultPath;
         private CancellationTokenSource cancel;
         private bool closing;
+        private readonly EngineFiles files = new EngineFiles();
+        private readonly Stopwatch clock = Stopwatch.StartNew();
+        private readonly DispatcherTimer refresh = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+        private TransferMeter meter;
 
         public MainWindow(string[] args) : this(args, Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OneClickUnpack", "profiles.dat")) { }
@@ -30,6 +35,8 @@ namespace OneClickUnpack
         {
             this.libraryPath = libraryPath;
             InitializeComponent();
+            Closed += (sender, e) => files.Dispose();
+            refresh.Tick += (sender, e) => TransferInfo.Text = meter.Describe(clock.Elapsed.TotalSeconds);
             MaxHeight = SystemParameters.WorkArea.Height;
             var icon = new IconBitmapDecoder(new Uri("pack://application:,,,/OneClickUnpack;component/App.ico"),
                 BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
@@ -142,13 +149,49 @@ namespace OneClickUnpack
         private void Log(string text)
         {
             history.Add(text);
-            SetStatus(text);
+            if (!cancel.IsCancellationRequested) SetStatus(text);
+        }
+
+        private void ResetTransfer(string message)
+        {
+            refresh.Stop();
+            meter = null;
+            TransferInfo.Text = message;
+            Percent.Text = "";
+            Progress.IsIndeterminate = true;
+            Progress.Value = 0;
+        }
+
+        private void ReportProgress(int value)
+        {
+            if (cancel.IsCancellationRequested) return;
+            if (value < 0) { ResetTransfer("正在检查压缩包…"); return; }
+            if (value >= 100) { ResetTransfer("本阶段正在收尾…"); return; }
+            Progress.IsIndeterminate = false;
+            Progress.Value = value;
+            Percent.Text = value + "%";
+            if (meter == null) TransferInfo.Text = TransferMeter.Sampling;
+        }
+
+        private void ReportTransfer(long done, long total)
+        {
+            if (cancel.IsCancellationRequested) return;
+            if (done >= total && total > 0) { ReportProgress(100); return; }
+            if (meter == null)
+            {
+                meter = new TransferMeter();
+                TransferInfo.Text = TransferMeter.Sampling;
+                refresh.Start();
+            }
+            meter.Report(done, total, clock.Elapsed.TotalSeconds);
+            if (total > 0) ReportProgress(Math.Min(99, (int)(100.0 * done / total)));
         }
 
         private void StopTask()
         {
             cancel.Cancel();
             Start.IsEnabled = false;
+            ResetTransfer("");
             SetStatus("正在取消并清理临时文件…");
         }
 
@@ -158,14 +201,15 @@ namespace OneClickUnpack
             cancel = new CancellationTokenSource();
             var token = cancel.Token;
             var recursive = Nested.IsChecked == true;
+            bool fast = recursive && FastMode.IsChecked == true;
             string password = Secret.Password;
             var store = OpenLibrary();
             Options.IsEnabled = false;
             OpenFolder.Visibility = About.Visibility = Details.Visibility = Visibility.Collapsed;
             Start.Content = "取消解压";
             Start.IsDefault = false;
-            Progress.Visibility = Visibility.Visible;
-            Progress.IsIndeterminate = true;
+            Progress.Visibility = TransferInfo.Visibility = Visibility.Visible;
+            ResetTransfer("正在查找压缩包…");
             resultPath = null;
             history.Clear();
             if (store == null) history.Add("无法读取常用密码库，已保留原文件，本次可手动输入。");
@@ -175,24 +219,33 @@ namespace OneClickUnpack
             {
                 var result = await Task.Run(() =>
                 {
-                    using (var files = new EngineFiles())
+                    job = new Extractor(files.Unpack(), line => Dispatcher.Invoke(() => Log(line)),
+                        value => Dispatcher.Invoke(() => ReportProgress(value)), token)
                     {
-                        job = new Extractor(files.Unpack(), line => Dispatcher.Invoke(() => Log(line)),
-                            value => Dispatcher.Invoke(() =>
-                            {
-                                Progress.IsIndeterminate = value < 0;
-                                Progress.Value = Math.Max(0, value);
-                            }), token) { Recursive = recursive, Store = store };
-                        job.AskPassword = (name, depth, retry) => Dispatcher.Invoke(() =>
-                        {
-                            token.ThrowIfCancellationRequested();
-                            var prompt = new PasswordWindow(this, store, "", name, retry);
-                            return prompt.ShowDialog() == true ? prompt.Choice : null;
-                        });
-                        return job.Run(inputs, destination, password);
-                    }
+                        Recursive = recursive, FastMode = fast, Store = store,
+                        Transfer = (done, total) => Dispatcher.Invoke(() => ReportTransfer(done, total))
+                    };
+                    job.AskPassword = (name, depth, retry) => Dispatcher.Invoke(() =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        ResetTransfer("等待输入解压密码…");
+                        var prompt = new PasswordWindow(this, store, "", name, retry);
+                        bool accepted = prompt.ShowDialog() == true;
+                        ResetTransfer("正在检查压缩包…");
+                        return accepted ? prompt.Choice : null;
+                    });
+                    return job.Run(inputs, destination, password);
                 });
-                if (result.Errors.Count == 0) SetStatus($"解压完成 · 共 {result.Completed} 个压缩包", "Accent");
+                string summary = $"解压完成 · 共 {result.Completed} 个压缩包";
+                if (result.SkippedBytes > 0)
+                {
+                    long bytes = result.SkippedBytes;
+                    string saved = bytes >= 1e9 ? $"{bytes / 1e9:F2} GB" : bytes >= 1e6 ? $"{bytes / 1e6:F1} MB" :
+                                   bytes >= 1000 ? $"{bytes / 1e3:F1} KB" : $"{bytes} B";
+                    summary = $"完成 {result.Completed} 个包 · 少写 {saved}";
+                    history.Add($"减少中间文件写入 · {saved}（{bytes:N0} 字节）");
+                }
+                if (result.Errors.Count == 0) SetStatus(summary, "Accent");
                 else if (result.Completed == 0) SetStatus(result.Errors[0], "Warning");
                 else SetStatus($"已解压 {result.Completed} 个，{result.Errors.Count} 项未完成", "Warning");
             }
@@ -218,7 +271,8 @@ namespace OneClickUnpack
                 password = null;
                 store = null;
                 Options.IsEnabled = true;
-                Progress.Visibility = Visibility.Collapsed;
+                ResetTransfer("");
+                Progress.Visibility = TransferInfo.Visibility = Visibility.Collapsed;
                 About.Visibility = Visibility.Visible;
                 Details.Visibility = history.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
                 Start.Content = "再次解压";
