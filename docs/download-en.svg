@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="248" height="46" viewBox="0 0 248 46" role="img" aria-label="Download for Windows x64">
+  <rect x=".5" y=".5" width="247" height="45" rx="8" fill="#006e5a" stroke="#379a83"/>
+  <g fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" transform="translate(17 12)">
+    <path d="M10 1v13m-6-6 6 6 6-6M1 14v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/>
+  </g>
+  <text x="139" y="29" font-family="Segoe UI, -apple-system, Arial, Microsoft YaHei, sans-serif" font-size="15" font-weight="600" fill="white" text-anchor="middle">Download for Windows x64</text>
+</svg>
